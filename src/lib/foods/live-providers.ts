@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from 'node:crypto';
 import type { FoodItem, FoodServingOption, Micronutrients, NutritionBasis } from '@/types/nutrition';
 import { deduplicateSearchResults, normalizeBarcode } from '@/lib/foods/dedup';
 import { parseOffProduct, type OffProduct } from '@/lib/foods/off-adapter';
@@ -12,6 +13,7 @@ export interface LiveSearchResult {
   partialError?: string;
   providersUsed: string[];
   fatsecretResultCount?: number;
+  fatsecretAuth?: 'oauth1' | 'oauth2';
 }
 
 const LIVE_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -51,9 +53,18 @@ function setBoundedCache<T>(map: Map<string, CacheEntry<T>>, key: string, value:
   map.set(key, { value, expiresAt: Date.now() + LIVE_CACHE_TTL_MS });
 }
 
+const hasFatSecretOAuth2 = (): boolean =>
+  isNonEmptyEnv(process.env.FATSECRET_CLIENT_ID) && isNonEmptyEnv(process.env.FATSECRET_CLIENT_SECRET);
+
+function getFatSecretOAuth1Credentials(): { key: string; secret: string } | null {
+  const key = process.env.FATSECRET_CONSUMER_KEY?.trim();
+  const secret = process.env.FATSECRET_CONSUMER_SECRET?.trim();
+  return key && secret ? { key, secret } : null;
+}
+
 export function getConfiguredLiveProviders(): string[] {
   const providers: LiveProviderId[] = ['off', 'usda'];
-  if (isNonEmptyEnv(process.env.FATSECRET_CLIENT_ID) && isNonEmptyEnv(process.env.FATSECRET_CLIENT_SECRET)) providers.push('fatsecret');
+  if (getFatSecretOAuth1Credentials() || hasFatSecretOAuth2()) providers.push('fatsecret');
   if (isNonEmptyEnv(process.env.EDAMAM_APP_ID) && isNonEmptyEnv(process.env.EDAMAM_APP_KEY)) providers.push('edamam');
   if (isNonEmptyEnv(process.env.NUTRITIONIX_APP_ID) && isNonEmptyEnv(process.env.NUTRITIONIX_APP_KEY)) providers.push('nutritionix');
   return providers;
@@ -375,25 +386,45 @@ function mapFatSecretFood(raw: FatSecretFoodRaw, barcode?: string): FoodItem | n
   });
 }
 
+const FATSECRET_METHOD_URL = 'https://platform.fatsecret.com/rest/server.api';
+const encodeOAuthParam = (value: string): string =>
+  encodeURIComponent(value).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+
+function signFatSecretSearch(params: URLSearchParams, key: string, secret: string): void {
+  params.set('oauth_consumer_key', key);
+  params.set('oauth_signature_method', 'HMAC-SHA1');
+  params.set('oauth_timestamp', String(Math.floor(Date.now() / 1000)));
+  params.set('oauth_nonce', randomBytes(16).toString('hex'));
+  params.set('oauth_version', '1.0');
+
+  const encoded = Array.from(params, ([name, value]) => [encodeOAuthParam(name), encodeOAuthParam(value)]);
+  encoded.sort(([ak, av], [bk, bv]) => ak < bk ? -1 : ak > bk ? 1 : av < bv ? -1 : av > bv ? 1 : 0);
+  const normalized = encoded.map(([name, value]) => `${name}=${value}`).join('&');
+  const base = ['POST', FATSECRET_METHOD_URL, normalized].map(encodeOAuthParam).join('&');
+  const signature = createHmac('sha1', `${encodeOAuthParam(secret)}&`).update(base).digest('base64');
+  params.set('oauth_signature', signature);
+}
+
 async function searchFatSecretLive(query: string, signal?: AbortSignal): Promise<FoodItem[]> {
-  const token = await getFatSecretAccessToken(signal);
-  // Use the method-based search for OAuth2 Basic credentials.
+  const params = new URLSearchParams({
+    method: 'foods.search',
+    search_expression: query,
+    format: 'json',
+    max_results: '15',
+  });
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/x-www-form-urlencoded',
+    Accept: 'application/json',
+  };
+  const oauth1 = getFatSecretOAuth1Credentials();
+  if (oauth1) {
+    signFatSecretSearch(params, oauth1.key, oauth1.secret);
+  } else {
+    headers.Authorization = `Bearer ${await getFatSecretAccessToken(signal)}`;
+  }
   const res = await fetchWithTimeout(
-    'https://platform.fatsecret.com/rest/server.api',
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
-      },
-      body: new URLSearchParams({
-        method: 'foods.search',
-        search_expression: query,
-        format: 'json',
-        max_results: '15',
-      }).toString(),
-    },
+    FATSECRET_METHOD_URL,
+    { method: 'POST', headers, body: params.toString() },
     signal
   );
   if (!res.ok) throw new Error(`FatSecret search returned ${res.status}`);
@@ -545,7 +576,8 @@ export async function searchLiveProviders(
   const trimmed = query.trim();
   if (!trimmed) return { items: [], providersUsed: [] };
   const configured = getConfiguredLiveProviders();
-  const cacheKey = `${trimmed.toLowerCase()}|${(options?.region ?? '').trim().toLowerCase()}|${configured.join(',')}`;
+  const fatsecretAuth = configured.includes('fatsecret') ? (getFatSecretOAuth1Credentials() ? 'oauth1' : 'oauth2') : undefined;
+  const cacheKey = `${trimmed.toLowerCase()}|${(options?.region ?? '').trim().toLowerCase()}|${configured.join(',')}|${fatsecretAuth ?? ''}`;
   const cached = getBoundedCache(searchCache, cacheKey);
   if (cached) return cached;
 
@@ -576,6 +608,7 @@ export async function searchLiveProviders(
   const result: LiveSearchResult = {
     items: deduplicateSearchResults(allItems),
     providersUsed,
+    ...(fatsecretAuth ? { fatsecretAuth } : {}),
     ...(providersUsed.includes('fatsecret')
       ? { fatsecretResultCount: allItems.filter((item) => item.source === 'fatsecret').length }
       : {}),
@@ -658,7 +691,7 @@ export async function lookupBarcodeLiveProviders(
   if (!normalized && (rawDigits.length < 8 || rawDigits.length > 14)) return null;
 
   const lookupCode = rawDigits.length >= 8 && rawDigits.length <= 14 ? rawDigits : normalized!;
-  const configured = getConfiguredLiveProviders();
+  const configured = getConfiguredLiveProviders().filter((provider) => provider !== 'fatsecret' || hasFatSecretOAuth2());
   const cacheKey = `${normalized ?? lookupCode}|${configured.join(',')}`;
   const cached = getBoundedCache(barcodeCache, cacheKey);
   if (cached !== undefined) return cached;

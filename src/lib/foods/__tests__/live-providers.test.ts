@@ -28,6 +28,8 @@ const PROVIDER_ENV_KEYS = [
   'USDA_API_KEY',
   'FATSECRET_CLIENT_ID',
   'FATSECRET_CLIENT_SECRET',
+  'FATSECRET_CONSUMER_KEY',
+  'FATSECRET_CONSUMER_SECRET',
   'EDAMAM_APP_ID',
   'EDAMAM_APP_KEY',
   'NUTRITIONIX_APP_ID',
@@ -178,6 +180,47 @@ describe('live-providers and unified food API routes', () => {
   });
 
   describe('searchLiveProviders', () => {
+    it('signs FatSecret search with OAuth 1.0 instead of requesting a bearer token', async () => {
+      process.env.FATSECRET_CONSUMER_KEY = 'demo';
+      process.env.FATSECRET_CONSUMER_SECRET = 'demo&secret';
+      process.env.FATSECRET_CLIENT_ID = 'unused-id';
+      process.env.FATSECRET_CLIENT_SECRET = 'unused-secret';
+      const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes('openfoodfacts.org')) return makeJsonResponse({ products: [] });
+        if (url.includes('api.nal.usda.gov')) return makeJsonResponse({ foods: [] });
+        if (url === 'https://platform.fatsecret.com/rest/server.api') {
+          return makeJsonResponse({ foods: { food: {
+            food_id: '42',
+            food_name: 'Chicken & Rice',
+            food_description: 'Per 100g - Calories: 100kcal | Fat: 1g | Carbs: 15g | Protein: 8g',
+          } } });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+      const result = await searchLiveProviders("Café & O'ats");
+      expect(result.items).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'fatsecret:42' })]));
+      expect(result.fatsecretAuth).toBe('oauth1');
+      expect(fetchMock.mock.calls.some(([input]) => String(input).includes('oauth.fatsecret.com'))).toBe(false);
+      const call = fetchMock.mock.calls.find(([input]) => String(input) === 'https://platform.fatsecret.com/rest/server.api');
+      expect(call?.[1]).toMatchObject({ method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
+      expect(new Headers(call?.[1]?.headers).has('Authorization')).toBe(false);
+      const body = new URLSearchParams(String(call?.[1]?.body));
+      expect(body.get('method')).toBe('foods.search');
+      expect(body.get('search_expression')).toBe("Café & O'ats");
+      expect(body.get('oauth_consumer_key')).toBe('demo');
+      expect(body.get('oauth_signature_method')).toBe('HMAC-SHA1');
+      expect(body.get('oauth_version')).toBe('1.0');
+      expect(body.get('oauth_nonce')).toMatch(/^[0-9a-f]{32}$/);
+      expect(body.get('oauth_timestamp')).toMatch(/^\d{10}$/);
+      const normalized = `format=json&max_results=15&method=foods.search&oauth_consumer_key=demo&oauth_nonce=${body.get('oauth_nonce')}&oauth_signature_method=HMAC-SHA1&oauth_timestamp=${body.get('oauth_timestamp')}&oauth_version=1.0&search_expression=Caf%C3%A9%20%26%20O%27ats`;
+      const expected = crypto.createHmac('sha1', 'demo%26secret&')
+        .update(`POST&https%3A%2F%2Fplatform.fatsecret.com%2Frest%2Fserver.api&${encodeURIComponent(normalized)}`)
+        .digest('base64');
+      expect(body.get('oauth_signature')).toBe(expected);
+      expect(String(call?.[1]?.body)).not.toContain('secret');
+    });
+
     it('does NOT call commercial APIs when env vars are unset and caches identical queries', async () => {
       const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
         const url = String(input);
@@ -373,7 +416,7 @@ describe('live-providers and unified food API routes', () => {
         const body = await preview.json();
         expect(body.partialError).toBe('fatsecret: FatSecret API error 21');
         expect(body.providersUsed).not.toContain('fatsecret');
-        expect(body.diagnostics.fatsecret).toEqual({ beforeFiltering: null, inResults: 0 });
+        expect(body.diagnostics.fatsecret).toEqual({ auth: 'oauth2', beforeFiltering: null, inResults: 0 });
         expect(preview.headers.get('Cache-Control')).toBe('private, no-store');
         vi.stubEnv('VERCEL_ENV', 'production');
         const production = await searchRoute(req);

@@ -83,6 +83,7 @@ async function handleGet(request: NextRequest): Promise<NextResponse> {
       ...(showDiagnostics ? {
         diagnostics: {
           fatsecret: {
+            auth: liveResult.fatsecretAuth ?? null,
             beforeFiltering: liveResult.fatsecretResultCount ?? null,
             inResults: merged.filter((item) => item.source === 'fatsecret').length,
           },
