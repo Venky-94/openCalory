@@ -341,6 +341,7 @@ describe('live-providers and unified food API routes', () => {
         expect.arrayContaining(['off', 'usda', 'fatsecret', 'edamam', 'nutritionix'])
       );
       expect(res.items.some((i) => i.source === 'fatsecret')).toBe(true);
+      expect(res.fatsecretResultCount).toBe(1);
       expect(res.items.some((i) => i.source === 'edamam')).toBe(true);
       expect(res.items.some((i) => i.source === 'nutritionix')).toBe(true);
 
@@ -352,6 +353,36 @@ describe('live-providers and unified food API routes', () => {
   });
 
   describe('GET /api/foods/search', () => {
+    it('reports only the FatSecret error code and limits diagnostic counts to Preview', async () => {
+      vi.stubEnv('FATSECRET_CLIENT_ID', 'fs-id');
+      vi.stubEnv('FATSECRET_CLIENT_SECRET', 'fs-secret');
+      vi.stubEnv('VERCEL_ENV', 'preview');
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes('oauth.fatsecret.com')) return makeJsonResponse({ access_token: 'mock-fs-token' });
+        if (url === 'https://platform.fatsecret.com/rest/server.api') {
+          return makeJsonResponse({ error: { code: 21, message: 'sensitive provider message' } });
+        }
+        if (url.includes('openfoodfacts.org')) return makeJsonResponse({ products: [] });
+        if (url.includes('api.nal.usda.gov')) return makeJsonResponse({ foods: [] });
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+      const req = new NextRequest('http://localhost:3000/api/foods/search?q=egg&online=1&diagnostics=1');
+      try {
+        const preview = await searchRoute(req);
+        const body = await preview.json();
+        expect(body.partialError).toBe('fatsecret: FatSecret API error 21');
+        expect(body.providersUsed).not.toContain('fatsecret');
+        expect(body.diagnostics.fatsecret).toEqual({ beforeFiltering: null, inResults: 0 });
+        expect(preview.headers.get('Cache-Control')).toBe('private, no-store');
+        vi.stubEnv('VERCEL_ENV', 'production');
+        const production = await searchRoute(req);
+        expect((await production.json()).diagnostics).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('returns local catalog results with 0 external fetch calls by default (online=0)', async () => {
       const fetchMock = vi.spyOn(globalThis, 'fetch');
 

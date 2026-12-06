@@ -11,6 +11,7 @@ export interface LiveSearchResult {
   items: FoodItem[];
   partialError?: string;
   providersUsed: string[];
+  fatsecretResultCount?: number;
 }
 
 const LIVE_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -396,7 +397,20 @@ async function searchFatSecretLive(query: string, signal?: AbortSignal): Promise
     signal
   );
   if (!res.ok) throw new Error(`FatSecret search returned ${res.status}`);
-  const rawFood = ((await res.json()) as { foods?: { food?: FatSecretFoodRaw | FatSecretFoodRaw[] } })?.foods?.food;
+  const payload = (await res.json()) as {
+    error?: { code?: unknown };
+    foods?: { food?: FatSecretFoodRaw | FatSecretFoodRaw[] };
+  };
+  if (payload?.error) {
+    // The method-based API can report an error in a successful HTTP response.
+    // Only surface the numeric code: the provider message can contain details.
+    const code = payload.error.code;
+    const safeCode = (typeof code === 'number' || typeof code === 'string') && /^\d{1,5}$/.test(String(code))
+      ? String(code)
+      : null;
+    throw new Error(safeCode ? `FatSecret API error ${safeCode}` : 'FatSecret API error');
+  }
+  const rawFood = payload?.foods?.food;
   return (Array.isArray(rawFood) ? rawFood : rawFood ? [rawFood] : [])
     .map((e) => mapFatSecretFood(e))
     .filter((x): x is FoodItem => x !== null);
@@ -562,6 +576,9 @@ export async function searchLiveProviders(
   const result: LiveSearchResult = {
     items: deduplicateSearchResults(allItems),
     providersUsed,
+    ...(providersUsed.includes('fatsecret')
+      ? { fatsecretResultCount: allItems.filter((item) => item.source === 'fatsecret').length }
+      : {}),
     ...(errors.length > 0 ? { partialError: errors.join('; ') } : {}),
   };
   if (providersUsed.length > 0 && errors.length === 0) setBoundedCache(searchCache, cacheKey, result);

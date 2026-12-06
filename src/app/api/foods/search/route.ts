@@ -72,6 +72,7 @@ async function handleGet(request: NextRequest): Promise<NextResponse> {
   const merged = deduplicateSearchResults([...catalogItems, ...liveResult.items]).slice(0, limit);
   const providersUsed = ['catalog', ...liveResult.providersUsed];
   const combinedPartialError = [catalogError, liveResult.partialError].filter(Boolean).join(' ');
+  const showDiagnostics = process.env.VERCEL_ENV === 'preview' && searchParams.get('diagnostics') === '1';
 
   return NextResponse.json(
     {
@@ -79,11 +80,19 @@ async function handleGet(request: NextRequest): Promise<NextResponse> {
       source: 'catalog+live' as const,
       ...(combinedPartialError ? { partialError: combinedPartialError } : {}),
       providersUsed,
+      ...(showDiagnostics ? {
+        diagnostics: {
+          fatsecret: {
+            beforeFiltering: liveResult.fatsecretResultCount ?? null,
+            inResults: merged.filter((item) => item.source === 'fatsecret').length,
+          },
+        },
+      } : {}),
     },
     {
       status: 200,
       headers: {
-        'Cache-Control': 'private, max-age=60',
+        'Cache-Control': showDiagnostics ? 'private, no-store' : 'private, max-age=60',
       },
     }
   );
