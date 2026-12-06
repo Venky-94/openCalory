@@ -261,7 +261,7 @@ describe('live-providers and unified food API routes', () => {
         if (url.includes('oauth.fatsecret.com/connect/token')) {
           return makeJsonResponse({ access_token: 'mock-fs-token', expires_in: 3600 });
         }
-        if (url.includes('platform.fatsecret.com/rest/foods/search')) {
+        if (url === 'https://platform.fatsecret.com/rest/server.api') {
           return makeJsonResponse({
             foods: {
               food: [
@@ -321,6 +321,22 @@ describe('live-providers and unified food API routes', () => {
       });
 
       const res = await searchLiveProviders('protein bar');
+      const tokenCall = fetchMock.mock.calls.find(([input]) => String(input) === 'https://oauth.fatsecret.com/connect/token');
+      expect(tokenCall?.[1]?.body).toBe('grant_type=client_credentials&scope=basic');
+      const searchCall = fetchMock.mock.calls.find(([input]) => String(input) === 'https://platform.fatsecret.com/rest/server.api');
+      expect(searchCall?.[1]).toMatchObject({
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer mock-fs-token',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+      });
+      expect(Object.fromEntries(new URLSearchParams(String(searchCall?.[1]?.body)))).toEqual({
+        method: 'foods.search',
+        search_expression: 'protein bar',
+        format: 'json',
+        max_results: '15',
+      });
       expect(res.providersUsed).toEqual(
         expect.arrayContaining(['off', 'usda', 'fatsecret', 'edamam', 'nutritionix'])
       );

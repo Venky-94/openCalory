@@ -376,11 +376,25 @@ function mapFatSecretFood(raw: FatSecretFoodRaw, barcode?: string): FoodItem | n
 
 async function searchFatSecretLive(query: string, signal?: AbortSignal): Promise<FoodItem[]> {
   const token = await getFatSecretAccessToken(signal);
-  const url = new URL('https://platform.fatsecret.com/rest/foods/search/v1');
-  url.searchParams.set('search_expression', query);
-  url.searchParams.set('format', 'json');
-  url.searchParams.set('max_results', '15');
-  const res = await fetchWithTimeout(url.toString(), { method: 'GET', headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' } }, signal);
+  // Use the method-based search for OAuth2 Basic credentials.
+  const res = await fetchWithTimeout(
+    'https://platform.fatsecret.com/rest/server.api',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      },
+      body: new URLSearchParams({
+        method: 'foods.search',
+        search_expression: query,
+        format: 'json',
+        max_results: '15',
+      }).toString(),
+    },
+    signal
+  );
   if (!res.ok) throw new Error(`FatSecret search returned ${res.status}`);
   const rawFood = ((await res.json()) as { foods?: { food?: FatSecretFoodRaw | FatSecretFoodRaw[] } })?.foods?.food;
   return (Array.isArray(rawFood) ? rawFood : rawFood ? [rawFood] : [])
